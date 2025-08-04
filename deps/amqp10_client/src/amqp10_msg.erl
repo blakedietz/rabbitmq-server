@@ -2,7 +2,7 @@
 %% License, v. 2.0. If a copy of the MPL was not distributed with this
 %% file, You can obtain one at https://mozilla.org/MPL/2.0/.
 %%
-%% Copyright (c) 2007-2025 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
+%% Copyright (c) 2007-2024 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
 %%
 -module(amqp10_msg).
 
@@ -37,8 +37,6 @@
          set_delivery_annotations/2,
          set_message_annotations/2
         ]).
-
--import(amqp10_client_types, [utf8/1]).
 
 -include_lib("amqp10_common/include/amqp10_framing.hrl").
 
@@ -266,24 +264,23 @@ body_bin(#amqp10_msg{body = #'v1_0.amqp_value'{} = Body}) ->
 %% following stucture:
 %% {amqp10_disposition, {accepted | rejected, DeliveryTag}}
 -spec new(delivery_tag(), amqp10_body() | binary(), boolean()) -> amqp10_msg().
-new(DeliveryTag, Bin, Settled) when is_binary(Bin) ->
-    Body = [#'v1_0.data'{content = Bin}],
-    new(DeliveryTag, Body, Settled);
+new(DeliveryTag, Body, Settled) when is_binary(Body) ->
+    #amqp10_msg{transfer = #'v1_0.transfer'{delivery_tag = {binary, DeliveryTag},
+                                            settled = Settled,
+                                            message_format = {uint, ?MESSAGE_FORMAT}},
+                body = [#'v1_0.data'{content = Body}]};
 new(DeliveryTag, Body, Settled) -> % TODO: constrain to amqp types
-    #amqp10_msg{
-       transfer = #'v1_0.transfer'{
-                     delivery_tag = {binary, DeliveryTag},
-                     settled = Settled,
-                     message_format = {uint, ?MESSAGE_FORMAT}},
-       %% This lib is safe by default.
-       header = #'v1_0.header'{durable = true},
-       body = Body}.
+    #amqp10_msg{transfer = #'v1_0.transfer'{delivery_tag = {binary, DeliveryTag},
+                                            settled = Settled,
+                                            message_format = {uint, ?MESSAGE_FORMAT}},
+                body = Body}.
 
 %% @doc Create a new settled amqp10 message using the specified delivery tag
 %% and body.
 -spec new(delivery_tag(), amqp10_body() | binary()) -> amqp10_msg().
 new(DeliveryTag, Body) ->
     new(DeliveryTag, Body, false).
+
 
 % First 3 octets are the format
 % the last 1 octet is the version
@@ -383,13 +380,13 @@ set_application_properties(
   Props0, #amqp10_msg{application_properties =
                       #'v1_0.application_properties'{content = APs0}} = Msg) ->
     Props = maps:fold(fun (K, V, S) ->
-                              S#{utf8(K) => amqp10_client_types:infer(V)}
+                              S#{utf8(K) => wrap_ap_value(V)}
                       end, maps:from_list(APs0), Props0),
     APs = #'v1_0.application_properties'{content = maps:to_list(Props)},
     Msg#amqp10_msg{application_properties = APs}.
 
 -spec set_delivery_annotations(#{binary() => binary() | integer() | string()},
-                               amqp10_msg()) -> amqp10_msg().
+                                 amqp10_msg()) -> amqp10_msg().
 set_delivery_annotations(Props,
                          #amqp10_msg{delivery_annotations = undefined} =
                          Msg) ->
@@ -397,30 +394,51 @@ set_delivery_annotations(Props,
     set_delivery_annotations(Props,
                              Msg#amqp10_msg{delivery_annotations = Anns});
 set_delivery_annotations(
-  Props, #amqp10_msg{delivery_annotations =
-                     #'v1_0.delivery_annotations'{content = Anns0}} = Msg) ->
-    Anns1 = maps:fold(fun (K, V, S) ->
-                              S#{sym(K) => amqp10_client_types:infer(V)}
-                      end, maps:from_list(Anns0), Props),
-    Anns = #'v1_0.delivery_annotations'{content = maps:to_list(Anns1)},
-    Msg#amqp10_msg{delivery_annotations = Anns}.
+  Props0, #amqp10_msg{delivery_annotations =
+                      #'v1_0.delivery_annotations'{content = Anns0}} = Msg) ->
+    Anns = maps:fold(fun (K, V, S) ->
+                             S#{sym(K) => wrap_ap_value(V)}
+                     end, maps:from_list(Anns0), Props0),
+    Anns1 = #'v1_0.delivery_annotations'{content = maps:to_list(Anns)},
+    Msg#amqp10_msg{delivery_annotations = Anns1}.
 
 -spec set_message_annotations(#{binary() => binary() | number() | string() | tuple()},
                               amqp10_msg()) -> amqp10_msg().
 set_message_annotations(Props,
-                        #amqp10_msg{message_annotations = undefined} =
-                        Msg) ->
+                         #amqp10_msg{message_annotations = undefined} =
+                         Msg) ->
     Anns = #'v1_0.message_annotations'{content = []},
     set_message_annotations(Props,
-                            Msg#amqp10_msg{message_annotations = Anns});
+                             Msg#amqp10_msg{message_annotations = Anns});
 set_message_annotations(
-  Props, #amqp10_msg{message_annotations =
-                     #'v1_0.message_annotations'{content = Anns0}} = Msg) ->
-    Anns1 = maps:fold(fun (K, V, S) ->
-                              S#{sym(K) => amqp10_client_types:infer(V)}
-                      end, maps:from_list(Anns0), Props),
-    Anns = #'v1_0.message_annotations'{content = maps:to_list(Anns1)},
-    Msg#amqp10_msg{message_annotations = Anns}.
+  Props0, #amqp10_msg{message_annotations =
+                      #'v1_0.message_annotations'{content = Anns0}} = Msg) ->
+    Anns = maps:fold(fun (K, V, S) ->
+                             S#{sym(K) => wrap_ap_value(V)}
+                     end, maps:from_list(Anns0), Props0),
+    Anns1 = #'v1_0.message_annotations'{content = maps:to_list(Anns)},
+    Msg#amqp10_msg{message_annotations = Anns1}.
+
+wrap_ap_value(true) ->
+    {boolean, true};
+wrap_ap_value(false) ->
+    {boolean, false};
+wrap_ap_value(V) when is_binary(V) ->
+    utf8(V);
+wrap_ap_value(V) when is_list(V) ->
+    utf8(list_to_binary(V));
+wrap_ap_value(V) when is_atom(V) ->
+    utf8(atom_to_binary(V));
+wrap_ap_value(V) when is_integer(V) ->
+    case V < 0 of
+        true -> {int, V};
+        false -> {uint, V}
+    end;
+wrap_ap_value(V) when is_number(V) ->
+    %% AMQP double and Erlang float are both 64-bit.
+    {double, V};
+wrap_ap_value(TaggedValue) when is_tuple(TaggedValue) ->
+    TaggedValue.
 
 %% LOCAL
 header_value(durable, undefined) -> false;
@@ -456,6 +474,7 @@ parse_from_amqp(#'v1_0.footer'{} = Header, AmqpMsg) ->
     AmqpMsg#amqp10_msg{footer = Header}.
 
 unpack(V) -> amqp10_client_types:unpack(V).
+utf8(V) -> amqp10_client_types:utf8(V).
 sym(B) when is_list(B) -> {symbol, list_to_binary(B)};
 sym(B) when is_binary(B) -> {symbol, B}.
 uint(B) -> {uint, B}.

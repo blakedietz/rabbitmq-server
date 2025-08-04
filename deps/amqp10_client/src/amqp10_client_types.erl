@@ -2,14 +2,13 @@
 %% License, v. 2.0. If a copy of the MPL was not distributed with this
 %% file, You can obtain one at https://mozilla.org/MPL/2.0/.
 %%
-%% Copyright (c) 2007-2025 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
+%% Copyright (c) 2007-2024 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
 %%
 -module(amqp10_client_types).
 
 -include_lib("amqp10_common/include/amqp10_framing.hrl").
 
 -export([unpack/1,
-         infer/1,
          utf8/1,
          uint/1,
          make_properties/1]).
@@ -74,32 +73,13 @@
               properties/0]).
 
 
-unpack({_, Value}) ->
-    Value;
-unpack(Value) ->
-    Value.
+unpack({_, Value}) -> Value;
+unpack(Value) -> Value.
 
-infer(V) when is_integer(V) ->
-    {long, V};
-infer(V) when is_number(V) ->
-    %% AMQP double and Erlang float are both 64-bit.
-    {double, V};
-infer(V) when is_boolean(V) ->
-    {boolean, V};
-infer(V) when is_atom(V) ->
-    {utf8, atom_to_binary(V, utf8)};
-infer(TaggedValue) when is_atom(element(1, TaggedValue)) ->
-    TaggedValue;
-infer(V) ->
-    utf8(V).
+utf8(S) when is_list(S) -> {utf8, list_to_binary(S)};
+utf8(B) when is_binary(B) -> {utf8, B}.
 
-utf8(V) when is_binary(V) ->
-    {utf8, V};
-utf8(V) when is_list(V) ->
-    {utf8, unicode:characters_to_binary(V)}.
-
-uint(N) ->
-    {uint, N}.
+uint(N) -> {uint, N}.
 
 make_properties(#{properties := Props})
   when map_size(Props) > 0 ->

@@ -2,15 +2,14 @@
 %% License, v. 2.0. If a copy of the MPL was not distributed with this
 %% file, You can obtain one at https://mozilla.org/MPL/2.0/.
 %%
-%% Copyright (c) 2007-2025 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
+%% Copyright (c) 2007-2024 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
 %%
 -module(amqp10_client_frame_reader).
 
 -behaviour(gen_statem).
 
--include("amqp10_client_internal.hrl").
+-include("amqp10_client.hrl").
 -include_lib("amqp10_common/include/amqp10_framing.hrl").
--include_lib("kernel/include/logger.hrl").
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
@@ -19,6 +18,7 @@
 %% API
 -export([start_link/2,
          set_connection/2,
+         close/1,
          register_session/3,
          unregister_session/4]).
 
@@ -28,6 +28,11 @@
          handle_event/4,
          code_change/4,
          terminate/3]).
+
+-define(RABBIT_TCP_OPTS, [binary,
+                          {packet, 0},
+                          {active, false},
+                          {nodelay, true}]).
 
 -type frame_type() ::  amqp | sasl.
 
@@ -39,7 +44,7 @@
 
 -record(state,
         {connection_sup :: pid(),
-         socket :: amqp10_client_socket:socket() | closed,
+         socket :: amqp10_client_connection:amqp10_socket() | undefined,
          buffer = <<>> :: binary(),
          frame_state :: #frame_state{} | undefined,
          connection :: pid() | undefined,
@@ -67,6 +72,9 @@ start_link(Sup, Config) ->
 set_connection(Reader, Connection) ->
     gen_statem:cast(Reader, {set_connection, Connection}).
 
+close(Reader) ->
+    gen_statem:cast(Reader, close).
+
 register_session(Reader, Session, OutgoingChannel) ->
     gen_statem:cast(Reader, {register_session, Session, OutgoingChannel}).
 
@@ -81,7 +89,6 @@ callback_mode() ->
     [handle_event_function].
 
 init([Sup, ConnConfig]) when is_map(ConnConfig) ->
-    process_flag(trap_exit, true),
     Port = maps:get(port, ConnConfig, 5672),
     %% combined the list of `addresses' with the value of the original `address' option if provided
     Addresses0 = maps:get(addresses, ConnConfig, []),
@@ -90,29 +97,43 @@ init([Sup, ConnConfig]) when is_map(ConnConfig) ->
                      Address   -> Addresses0 ++ [Address]
                  end,
     case connect_any(Addresses, Port, ConnConfig) of
-        {ok, Socket} ->
-            State = #state{connection_sup = Sup,
-                           socket = Socket,
-                           connection_config = ConnConfig},
-            {ok, expecting_connection_pid, State};
         {error, Reason} ->
-            {stop, Reason}
+            {stop, Reason};
+        Socket ->
+            State = #state{connection_sup = Sup, socket = Socket,
+                           connection_config = ConnConfig},
+            {ok, expecting_connection_pid, State}
+    end.
+
+connect(Address, Port, #{tls_opts := {secure_port, Opts}}) ->
+    case ssl:connect(Address, Port, ?RABBIT_TCP_OPTS ++ Opts) of
+      {ok, S} ->
+          {ssl, S};
+      Err ->
+        Err
+    end;
+connect(Address, Port, _) ->
+    case gen_tcp:connect(Address, Port, ?RABBIT_TCP_OPTS) of
+      {ok, S} ->
+          {tcp, S};
+    Err ->
+        Err
     end.
 
 connect_any([Address], Port, ConnConfig) ->
-    amqp10_client_socket:connect(Address, Port, ConnConfig);
+  connect(Address, Port, ConnConfig);
 connect_any([Address | Addresses], Port, ConnConfig) ->
-    case amqp10_client_socket:connect(Address, Port, ConnConfig) of
-        {error, _} ->
-            connect_any(Addresses, Port, ConnConfig);
-        R ->
-            R
-    end.
+  case connect(Address, Port, ConnConfig) of
+    {error, _} ->
+      connect_any(Addresses, Port, ConnConfig);
+    R ->
+      R
+  end.
 
 handle_event(cast, {set_connection, ConnectionPid}, expecting_connection_pid,
              State=#state{socket = Socket}) ->
     ok = amqp10_client_connection:socket_ready(ConnectionPid, Socket),
-    amqp10_client_socket:set_active_once(Socket),
+    set_active_once(State),
     State1 = State#state{connection = ConnectionPid},
     {next_state, expecting_frame_header, State1};
 handle_event(cast, {register_session, Session, OutgoingChannel}, _StateName,
@@ -129,47 +150,41 @@ handle_event(cast, {unregister_session, _Session, OutgoingChannel, IncomingChann
     State1 = State#state{outgoing_channels = OutgoingChannels1,
                          incoming_channels = IncomingChannels1},
     {keep_state, State1};
+handle_event(cast, close, _StateName, State = #state{socket = Socket}) ->
+    _ = close_socket(Socket),
+    {stop, normal, State#state{socket = undefined}};
 
 handle_event({call, From}, _Action, _State, _Data) ->
     {keep_state_and_data, [{reply, From, ok}]};
 
-handle_event(info, {Tcp, _Sock, Packet}, StateName, State)
+handle_event(info, {Tcp, _, Packet}, StateName, #state{buffer = Buffer} = State)
   when Tcp == tcp orelse Tcp == ssl ->
-    handle_socket_input(Packet, StateName, State);
-handle_event(info, {gun_ws, WsPid, StreamRef, WsFrame}, StateName,
-             #state{socket = {ws, WsPid, StreamRef}} = State) ->
-    case WsFrame of
-        {binary, Bin} ->
-            handle_socket_input(Bin, StateName, State);
-        close ->
-            ?LOG_INFO("peer closed AMQP over WebSocket connection in state '~s'",
-                      [StateName]),
-            {stop, normal, socket_closed(State)};
-        {close, ReasonStatusCode, ReasonUtf8} ->
-            ?LOG_INFO("peer closed AMQP over WebSocket connection in state '~s', reason: ~b ~ts",
-                      [StateName, ReasonStatusCode, ReasonUtf8]),
-            {stop, {shutdown, {ReasonStatusCode, ReasonUtf8}}, socket_closed(State)}
+    Data = <<Buffer/binary, Packet/binary>>,
+    case handle_input(StateName, Data, State) of
+        {ok, NextState, Remaining, NewState0} ->
+            NewState = defer_heartbeat_timer(NewState0),
+            set_active_once(NewState),
+            {next_state, NextState, NewState#state{buffer = Remaining}};
+        {error, Reason, NewState} ->
+            {stop, Reason, NewState}
     end;
-handle_event(info, {TcpError, _Sock, Reason}, StateName, State)
+
+handle_event(info, {TcpError, _, Reason}, StateName, State)
   when TcpError == tcp_error orelse TcpError == ssl_error ->
-    ?LOG_WARNING("AMQP 1.0 connection socket errored, connection state: '~ts', reason: '~tp'",
-                 [StateName, Reason]),
-    {stop, {error, Reason}, socket_closed(State)};
+    logger:warning("AMQP 1.0 connection socket errored, connection state: '~ts', reason: '~tp'",
+                    [StateName, Reason]),
+    State1 = State#state{socket = undefined,
+                         buffer = <<>>,
+                         frame_state = undefined},
+    {stop, {error, Reason}, State1};
 handle_event(info, {TcpClosed, _}, StateName, State)
   when TcpClosed == tcp_closed orelse TcpClosed == ssl_closed ->
-    ?LOG_INFO("AMQP 1.0 connection socket was closed, connection state: '~ts'",
-                [StateName]),
-    {stop, normal, socket_closed(State)};
-handle_event(info, {gun_down, WsPid, _Proto, Reason, _Streams}, StateName,
-             #state{socket = {ws, WsPid, _StreamRef}} = State) ->
-    ?LOG_WARNING("AMQP over WebSocket process ~p lost connection in state: '~s': ~p",
-                 [WsPid, StateName, Reason]),
-    {stop, Reason, socket_closed(State)};
-handle_event(info, {'DOWN', _Mref, process, WsPid, Reason}, StateName,
-             #state{socket = {ws, WsPid, _StreamRef}} = State) ->
-    ?LOG_WARNING("AMQP over WebSocket process ~p terminated in state: '~s': ~p",
-                 [WsPid, StateName, Reason]),
-    {stop, Reason, socket_closed(State)};
+    logger:warning("AMQP 1.0 connection socket was closed, connection state: '~ts'",
+                    [StateName]),
+    State1 = State#state{socket = undefined,
+                         buffer = <<>>,
+                         frame_state = undefined},
+    {stop, normal, State1};
 
 handle_event(info, heartbeat, _StateName, #state{connection = Connection}) ->
     amqp10_client_connection:close(Connection,
@@ -177,8 +192,10 @@ handle_event(info, heartbeat, _StateName, #state{connection = Connection}) ->
     % do not stop as may want to read the peer's close frame
     keep_state_and_data.
 
-terminate(_Reason, _StateName, #state{socket = Socket}) ->
-    close_socket(Socket).
+terminate(normal, _StateName, #state{connection_sup = _Sup, socket = Socket}) ->
+    maybe_close_socket(Socket);
+terminate(_Reason, _StateName, #state{connection_sup = _Sup, socket = Socket}) ->
+    maybe_close_socket(Socket).
 
 code_change(_Vsn, State, Data, _Extra) ->
     {ok, State, Data}.
@@ -187,27 +204,20 @@ code_change(_Vsn, State, Data, _Extra) ->
 %%% Internal functions
 %%%===================================================================
 
-socket_closed(State) ->
-    State#state{socket = closed,
-                buffer = <<>>,
-                frame_state = undefined}.
-
-close_socket(closed) ->
+maybe_close_socket(undefined) ->
     ok;
-close_socket(Socket) ->
-    amqp10_client_socket:close(Socket).
+maybe_close_socket(Socket) ->
+    close_socket(Socket).
 
-handle_socket_input(Input, StateName, #state{socket = Socket,
-                                             buffer = Buffer} = State0) ->
-    Data = <<Buffer/binary, Input/binary>>,
-    case handle_input(StateName, Data, State0) of
-        {ok, NextStateName, Remaining, State1} ->
-            State = defer_heartbeat_timer(State1),
-            amqp10_client_socket:set_active_once(Socket),
-            {next_state, NextStateName, State#state{buffer = Remaining}};
-        {error, Reason, State} ->
-            {stop, Reason, State}
-    end.
+close_socket({tcp, Socket}) ->
+    gen_tcp:close(Socket);
+close_socket({ssl, Socket}) ->
+    ssl:close(Socket).
+
+set_active_once(#state{socket = {tcp, Socket}}) ->
+    ok = inet:setopts(Socket, [{active, once}]);
+set_active_once(#state{socket = {ssl, Socket}}) ->
+    ok = ssl:setopts(Socket, [{active, once}]).
 
 handle_input(expecting_frame_header,
              <<"AMQP", Protocol/unsigned, Maj/unsigned, Min/unsigned,
@@ -254,7 +264,7 @@ handle_input(expecting_frame_body, Data,
             handle_input(expecting_frame_header, Rest, State);
         {<<Body:BodyLength/binary, Rest/binary>>, _} ->
             State1 = State#state{frame_state = undefined},
-            BytesBody = byte_size(Body),
+            BytesBody = size(Body),
             {DescribedPerformative, BytesParsed} = amqp10_binary_parser:parse(Body),
             Performative = amqp10_framing:decode(DescribedPerformative),
             Payload = if BytesParsed < BytesBody ->

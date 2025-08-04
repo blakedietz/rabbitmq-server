@@ -2,12 +2,12 @@
 %% License, v. 2.0. If a copy of the MPL was not distributed with this
 %% file, You can obtain one at https://mozilla.org/MPL/2.0/.
 %%
-%% Copyright (c) 2007-2025 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
+%% Copyright (c) 2007-2024 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
 %%
 
 -module(amqp10_client).
 
--include("amqp10_client_internal.hrl").
+-include("amqp10_client.hrl").
 -include_lib("amqp10_common/include/amqp10_framing.hrl").
 
 -export([open_connection/1,
@@ -47,7 +47,6 @@
 
 -type terminus_durability() :: amqp10_client_session:terminus_durability().
 
--type terminus_address() :: amqp10_client_session:terminus_address().
 -type target_def() :: amqp10_client_session:target_def().
 -type source_def() :: amqp10_client_session:source_def().
 
@@ -65,7 +64,6 @@
               snd_settle_mode/0,
               rcv_settle_mode/0,
               terminus_durability/0,
-              terminus_address/0,
               target_def/0,
               source_def/0,
               attach_role/0,
@@ -146,8 +144,6 @@ begin_session_sync(Connection, Timeout) when is_pid(Connection) ->
             receive
                 {amqp10_event, {session, Session, begun}} ->
                     {ok, Session};
-                {amqp10_event, {session, Session, {begun, #'v1_0.begin'{}}}} ->
-                    {ok, Session};
                 {amqp10_event, {session, Session, {ended, Err}}} ->
                     {error, Err}
             after Timeout -> session_timeout
@@ -172,7 +168,7 @@ attach_sender_link_sync(Session, Name, Target) ->
 %% @doc Synchronously attach a link on 'Session'.
 %% This is a convenience function that awaits attached event
 %% for the link before returning.
--spec attach_sender_link_sync(pid(), binary(), terminus_address(),
+-spec attach_sender_link_sync(pid(), binary(), binary(),
                               snd_settle_mode()) ->
     {ok, link_ref()} | link_timeout.
 attach_sender_link_sync(Session, Name, Target, SettleMode) ->
@@ -181,7 +177,7 @@ attach_sender_link_sync(Session, Name, Target, SettleMode) ->
 %% @doc Synchronously attach a link on 'Session'.
 %% This is a convenience function that awaits attached event
 %% for the link before returning.
--spec attach_sender_link_sync(pid(), binary(), terminus_address(),
+-spec attach_sender_link_sync(pid(), binary(), binary(),
                               snd_settle_mode(), terminus_durability()) ->
     {ok, link_ref()} | link_timeout.
 attach_sender_link_sync(Session, Name, Target, SettleMode, Durability) ->
@@ -189,8 +185,6 @@ attach_sender_link_sync(Session, Name, Target, SettleMode, Durability) ->
                                    Durability),
     receive
         {amqp10_event, {link, Ref, attached}} ->
-            {ok, Ref};
-        {amqp10_event, {link, Ref, {attached, #'v1_0.attach'{}}}} ->
             {ok, Ref};
         {amqp10_event, {link, Ref, {detached, Err}}} ->
             {error, Err}
@@ -201,7 +195,7 @@ attach_sender_link_sync(Session, Name, Target, SettleMode, Durability) ->
 %% This is asynchronous and will notify completion of the attach request to the
 %% caller using an amqp10_event of the following format:
 %% {amqp10_event, {link, LinkRef, attached | {detached, Why}}}
--spec attach_sender_link(pid(), binary(), terminus_address()) -> {ok, link_ref()}.
+-spec attach_sender_link(pid(), binary(), binary()) -> {ok, link_ref()}.
 attach_sender_link(Session, Name, Target) ->
     % mixed should work with any type of msg
     attach_sender_link(Session, Name, Target, mixed).
@@ -210,7 +204,7 @@ attach_sender_link(Session, Name, Target) ->
 %% This is asynchronous and will notify completion of the attach request to the
 %% caller using an amqp10_event of the following format:
 %% {amqp10_event, {link, LinkRef, attached | {detached, Why}}}
--spec attach_sender_link(pid(), binary(), terminus_address(),
+-spec attach_sender_link(pid(), binary(), binary(),
                          snd_settle_mode()) ->
     {ok, link_ref()}.
 attach_sender_link(Session, Name, Target, SettleMode) ->
@@ -220,7 +214,7 @@ attach_sender_link(Session, Name, Target, SettleMode) ->
 %% This is asynchronous and will notify completion of the attach request to the
 %% caller using an amqp10_event of the following format:
 %% {amqp10_event, {link, LinkRef, attached | {detached, Why}}}
--spec attach_sender_link(pid(), binary(), terminus_address(),
+-spec attach_sender_link(pid(), binary(), binary(),
                          snd_settle_mode(), terminus_durability()) ->
     {ok, link_ref()}.
 attach_sender_link(Session, Name, Target, SettleMode, Durability) ->
@@ -248,6 +242,8 @@ attach_receiver_link(Session, Name, Source) ->
                            snd_settle_mode()) ->
     {ok, link_ref()}.
 attach_receiver_link(Session, Name, Source, SettleMode) ->
+    logger:info("attach_receiver_link (4-param): snd_settle_mode=~p, name=~p, source=~p", 
+                [SettleMode, Name, Source]),
     attach_receiver_link(Session, Name, Source, SettleMode, none).
 
 %% @doc Attaches a receiver link to a source.
@@ -258,6 +254,8 @@ attach_receiver_link(Session, Name, Source, SettleMode) ->
                            snd_settle_mode(), terminus_durability()) ->
     {ok, link_ref()}.
 attach_receiver_link(Session, Name, Source, SettleMode, Durability) ->
+    logger:info("attach_receiver_link (5-param): snd_settle_mode=~p, name=~p, source=~p", 
+                [SettleMode, Name, Source]),
     attach_receiver_link(Session, Name, Source, SettleMode, Durability, #{}).
 
 %% @doc Attaches a receiver link to a source.
@@ -268,6 +266,8 @@ attach_receiver_link(Session, Name, Source, SettleMode, Durability) ->
                            snd_settle_mode(), terminus_durability(), filter()) ->
     {ok, link_ref()}.
 attach_receiver_link(Session, Name, Source, SettleMode, Durability, Filter) ->
+    logger:info("attach_receiver_link (6-param): snd_settle_mode=~p, name=~p, source=~p", 
+                [SettleMode, Name, Source]),
     attach_receiver_link(Session, Name, Source, SettleMode, Durability, Filter, #{}).
 
 %% @doc Attaches a receiver link to a source.
@@ -287,6 +287,8 @@ attach_receiver_link(Session, Name, Source, SettleMode, Durability, Filter, Prop
        is_atom(Durability) andalso
        is_map(Filter) andalso
        is_map(Properties) ->
+    logger:info("attach_receiver_link: snd_settle_mode=~p, name=~p, source=~p", 
+                [SettleMode, Name, Source]),
     AttachArgs = #{name => Name,
                    role => {receiver, #{address => Source,
                                         durable => Durability}, self()},
@@ -341,7 +343,7 @@ flow_link_credit(#link_ref{role = receiver, session = Session,
        RenewWhenBelow =< Credit) ->
     Flow = #'v1_0.flow'{link_credit = {uint, Credit},
                         drain = Drain},
-    ok = amqp10_client_session:flow_link(Session, Handle, Flow, RenewWhenBelow).
+    ok = amqp10_client_session:flow(Session, Handle, Flow, RenewWhenBelow).
 
 %% @doc Stop a receiving link.
 %% See AMQP 1.0 spec §2.6.10.
@@ -350,7 +352,7 @@ stop_receiver_link(#link_ref{role = receiver,
                              link_handle = Handle}) ->
     Flow = #'v1_0.flow'{link_credit = {uint, 0},
                         echo = true},
-    ok = amqp10_client_session:flow_link(Session, Handle, Flow, never).
+    ok = amqp10_client_session:flow(Session, Handle, Flow, never).
 
 %%% messages
 

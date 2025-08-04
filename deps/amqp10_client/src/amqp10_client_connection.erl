@@ -2,17 +2,16 @@
 %% License, v. 2.0. If a copy of the MPL was not distributed with this
 %% file, You can obtain one at https://mozilla.org/MPL/2.0/.
 %%
-%% Copyright (c) 2007-2025 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
+%% Copyright (c) 2007-2024 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
 %%
 
 -module(amqp10_client_connection).
 
 -behaviour(gen_statem).
 
--include("amqp10_client_internal.hrl").
+-include("amqp10_client.hrl").
 -include_lib("amqp10_common/include/amqp10_framing.hrl").
 -include_lib("amqp10_common/include/amqp10_types.hrl").
--include_lib("kernel/include/logger.hrl").
 
 %% public API
 -export([open/1,
@@ -44,6 +43,8 @@
 
 -export([format_status/1]).
 
+-type amqp10_socket() :: {tcp, gen_tcp:socket()} | {ssl, ssl:sslsocket()}.
+
 -type milliseconds() :: non_neg_integer().
 
 -type address() :: inet:socket_address() | inet:hostname().
@@ -59,12 +60,9 @@
       address => address(),
       port => inet:port_number(),
       tls_opts => {secure_port, [ssl:tls_option()]},
-      ws_path => string(),
-      ws_opts => gun:opts(),
       notify => pid() | none, % the pid to send connection events to
       notify_when_opened => pid() | none,
       notify_when_closed => pid() | none,
-      notify_with_performative => boolean(),
       %% incoming maximum frame size set by our client application
       max_frame_size => pos_integer(), % TODO: constrain to large than 512
       %% outgoing maximum frame size set by AMQP peer in OPEN performative
@@ -84,13 +82,14 @@
          sessions_sup :: pid() | undefined,
          pending_session_reqs = [] :: [term()],
          reader :: pid() | undefined,
-         socket :: amqp10_client_socket:socket() | undefined,
+         socket :: amqp10_socket() | undefined,
          idle_time_out :: non_neg_integer() | undefined,
          heartbeat_timer :: timer:tref() | undefined,
          config :: connection_config()
         }).
 
--export_type([connection_config/0]).
+-export_type([connection_config/0,
+              amqp10_socket/0]).
 
 %% -------------------------------------------------------------------
 %% Public API.
@@ -152,7 +151,7 @@ start_link(Sup, Config) ->
 set_other_procs(Pid, OtherProcs) ->
     gen_statem:cast(Pid, {set_other_procs, OtherProcs}).
 
--spec socket_ready(pid(), amqp10_client_socket:socket()) -> ok.
+-spec socket_ready(pid(), amqp10_socket()) -> ok.
 socket_ready(Pid, Socket) ->
     gen_statem:cast(Pid, {socket_ready, Socket}).
 
@@ -186,10 +185,10 @@ expecting_socket(_EvtType, {socket_ready, Socket},
     Sasl = credentials_obfuscation:decrypt(maps:get(sasl, Cfg)),
     case Sasl of
         none ->
-            ok = amqp10_client_socket:send(Socket, ?AMQP_PROTOCOL_HEADER),
+            ok = socket_send(Socket, ?AMQP_PROTOCOL_HEADER),
             {next_state, hdr_sent, State1};
         _ ->
-            ok = amqp10_client_socket:send(Socket, ?SASL_PROTOCOL_HEADER),
+            ok = socket_send(Socket, ?SASL_PROTOCOL_HEADER),
             {next_state, sasl_hdr_sent, State1}
     end;
 expecting_socket(_EvtType, {set_other_procs, OtherProcs}, State) ->
@@ -205,12 +204,9 @@ expecting_socket({call, From}, begin_session,
 sasl_hdr_sent(_EvtType, {protocol_header_received, 3, 1, 0, 0}, State) ->
     {next_state, sasl_hdr_rcvds, State};
 sasl_hdr_sent({call, From}, begin_session,
-              #state{pending_session_reqs = PendingSessionReqs} = State) ->
+               #state{pending_session_reqs = PendingSessionReqs} = State) ->
     State1 = State#state{pending_session_reqs = [From | PendingSessionReqs]},
-    {keep_state, State1};
-sasl_hdr_sent(info, {'DOWN', MRef, process, _Pid, _},
-              #state{reader_m_ref = MRef}) ->
-    {stop, {shutdown, reader_down}}.
+    {keep_state, State1}.
 
 sasl_hdr_rcvds(_EvtType, #'v1_0.sasl_mechanisms'{
                             sasl_server_mechanisms = {array, symbol, AvailableMechs}},
@@ -231,7 +227,7 @@ sasl_hdr_rcvds({call, From}, begin_session,
 
 sasl_init_sent(_EvtType, #'v1_0.sasl_outcome'{code = {ubyte, 0}},
                #state{socket = Socket} = State) ->
-    ok = amqp10_client_socket:send(Socket, ?AMQP_PROTOCOL_HEADER),
+    ok = socket_send(Socket, ?AMQP_PROTOCOL_HEADER),
     {next_state, hdr_sent, State};
 sasl_init_sent(_EvtType, #'v1_0.sasl_outcome'{code = {ubyte, C}},
                #state{} = State) when C==1;C==2;C==3;C==4 ->
@@ -248,8 +244,8 @@ hdr_sent(_EvtType, {protocol_header_received, 0, 1, 0, 0}, State) ->
     end;
 hdr_sent(_EvtType, {protocol_header_received, Protocol, Maj, Min,
                                 Rev}, State) ->
-    ?LOG_WARNING("Unsupported protocol version: ~b ~b.~b.~b",
-                 [Protocol, Maj, Min, Rev]),
+    logger:warning("Unsupported protocol version: ~b ~b.~b.~b",
+                             [Protocol, Maj, Min, Rev]),
     {stop, normal, State};
 hdr_sent({call, From}, begin_session,
          #state{pending_session_reqs = PendingSessionReqs} = State) ->
@@ -257,7 +253,7 @@ hdr_sent({call, From}, begin_session,
     {keep_state, State1}.
 
 open_sent(_EvtType, #'v1_0.open'{max_frame_size = MaybeMaxFrameSize,
-                                 idle_time_out = Timeout} = Open,
+                                 idle_time_out = Timeout},
           #state{pending_session_reqs = PendingSessionReqs,
                  config = Config} = State0) ->
     State = case Timeout of
@@ -282,27 +278,13 @@ open_sent(_EvtType, #'v1_0.open'{max_frame_size = MaybeMaxFrameSize,
                        _ = gen_statem:reply(From, Ret),
                        S2
                end, State1, PendingSessionReqs),
-    ok = notify_opened(Config, Open),
+    ok = notify_opened(Config),
     {next_state, opened, State2#state{pending_session_reqs = []}};
 open_sent({call, From}, begin_session,
           #state{pending_session_reqs = PendingSessionReqs} = State) ->
     State1 = State#state{pending_session_reqs = [From | PendingSessionReqs]},
     {keep_state, State1};
-open_sent(_EvtType, {close, Reason}, State) ->
-    case send_close(State, Reason) of
-        ok ->
-            %% "After writing this frame the peer SHOULD continue to read from the connection
-            %% until it receives the partner's close frame (in order to guard against
-            %% erroneously or maliciously implemented partners, a peer SHOULD implement a
-            %% timeout to give its partner a reasonable time to receive and process the close
-            %% before giving up and simply closing the underlying transport mechanism)." [§2.4.3]
-            {next_state, close_sent, State, {state_timeout, ?TIMEOUT, received_no_close_frame}};
-        {error, closed} ->
-            {stop, normal, State};
-        Error ->
-            {stop, Error, State}
-    end;
-open_sent(info, {'DOWN', MRef, process, _, _},
+open_sent(info, {'DOWN', MRef, _, _, _},
           #state{reader_m_ref = MRef}) ->
     {stop, {shutdown, reader_down}}.
 
@@ -310,60 +292,47 @@ opened(_EvtType, heartbeat, State = #state{idle_time_out = T}) ->
     ok = send_heartbeat(State),
     {ok, Tmr} = start_heartbeat_timer(T),
     {keep_state, State#state{heartbeat_timer = Tmr}};
-opened(_EvtType, {close, Reason}, State) ->
+opened(_EvtType, {close, Reason}, State = #state{config = Config}) ->
+    %% We send the first close frame and wait for the reply.
     %% TODO: stop all sessions writing
     %% We could still accept incoming frames (See: 2.4.6)
+    ok = notify_closed(Config, Reason),
     case send_close(State, Reason) of
-        ok ->
-            %% "After writing this frame the peer SHOULD continue to read from the connection
-            %% until it receives the partner's close frame (in order to guard against
-            %% erroneously or maliciously implemented partners, a peer SHOULD implement a
-            %% timeout to give its partner a reasonable time to receive and process the close
-            %% before giving up and simply closing the underlying transport mechanism)." [§2.4.3]
-            {next_state, close_sent, State, {state_timeout, ?TIMEOUT, received_no_close_frame}};
-        {error, closed} ->
-            {stop, normal, State};
-        Error ->
-            {stop, Error, State}
-    end;
-opened(_EvtType, #'v1_0.close'{} = Close, State = #state{config = Config}) ->
-    %% We receive the first close frame, reply and terminate.
-    ok = notify_closed(Config, Close),
-    case send_close(State, none) of
-        ok              -> {stop, normal, State};
+        ok              -> {next_state, close_sent, State};
         {error, closed} -> {stop, normal, State};
         Error           -> {stop, Error, State}
     end;
+opened(_EvtType, #'v1_0.close'{error = Error}, State = #state{config = Config}) ->
+    %% We receive the first close frame, reply and terminate.
+    ok = notify_closed(Config, translate_err(Error)),
+    _ = send_close(State, none),
+    {stop, normal, State};
 opened({call, From}, begin_session, State) ->
     {Ret, State1} = handle_begin_session(From, State),
     {keep_state, State1, [{reply, From, Ret}]};
-opened(info, {'DOWN', MRef, process, _, _Info},
-       #state{reader_m_ref = MRef, config = Config}) ->
+opened(info, {'DOWN', MRef, _, _, _Info},
+            State = #state{reader_m_ref = MRef, config = Config}) ->
     %% reader has gone down and we are not already shutting down
     ok = notify_closed(Config, shutdown),
-    {stop, normal};
+    {stop, normal, State};
 opened(_EvtType, Frame, State) ->
-    ?LOG_WARNING("Unexpected connection frame ~tp when in state ~tp ",
-                 [Frame, State]),
-    keep_state_and_data.
+    logger:warning("Unexpected connection frame ~tp when in state ~tp ",
+                             [Frame, State]),
+    {keep_state, State}.
 
-close_sent(_EvtType, heartbeat, _Data) ->
-    keep_state_and_data;
-close_sent(_EvtType, {'EXIT', _Pid, shutdown}, _Data) ->
+close_sent(_EvtType, heartbeat, State) ->
+    {next_state, close_sent, State};
+close_sent(_EvtType, {'EXIT', _Pid, shutdown}, State) ->
     %% monitored processes may exit during closure
-    keep_state_and_data;
-close_sent(_EvtType, {'DOWN', _Ref, process, ReaderPid, _Reason},
-           #state{reader = ReaderPid}) ->
-    %% if the reader exits we probably won't receive a close frame
-    {stop, normal};
-close_sent(_EvtType, #'v1_0.close'{} = Close, #state{config = Config}) ->
-    ok = notify_closed(Config, Close),
-    {stop, normal};
-close_sent(state_timeout, received_no_close_frame, _Data) ->
-    {stop, normal};
-close_sent(_EvtType, #'v1_0.open'{}, _Data) ->
-    %% Transition from CLOSE_PIPE to CLOSE_SENT in figure 2.23.
-    keep_state_and_data.
+    {next_state, close_sent, State};
+close_sent(_EvtType, {'DOWN', _Ref, process, ReaderPid, _},
+           #state{reader = ReaderPid} = State) ->
+    %% if the reader exits we probably wont receive a close frame
+    {stop, normal, State};
+close_sent(_EvtType, #'v1_0.close'{}, State) ->
+    %% TODO: we should probably set up a timer before this to ensure
+    %% we close down event if no reply is received
+    {stop, normal, State}.
 
 set_other_procs0(OtherProcs, State) ->
     #{sessions_sup := SessionsSup,
@@ -465,7 +434,7 @@ send_open(#state{socket = Socket, config = Config0}) ->
     Encoded = amqp10_framing:encode_bin(Open),
     Frame = amqp10_binary_generator:build_frame(0, Encoded),
     ?DBG("CONN <- ~tp", [Open]),
-    amqp10_client_socket:send(Socket, Frame).
+    socket_send(Socket, Frame).
 
 
 send_close(#state{socket = Socket}, _Reason) ->
@@ -473,7 +442,14 @@ send_close(#state{socket = Socket}, _Reason) ->
     Encoded = amqp10_framing:encode_bin(Close),
     Frame = amqp10_binary_generator:build_frame(0, Encoded),
     ?DBG("CONN <- ~tp", [Close]),
-    amqp10_client_socket:send(Socket, Frame).
+    Ret = socket_send(Socket, Frame),
+    case Ret of
+        ok -> _ =
+              socket_shutdown(Socket, write),
+              ok;
+        _  -> ok
+    end,
+    Ret.
 
 send_sasl_init(State, anon) ->
     Frame = #'v1_0.sasl_init'{mechanism = {symbol, <<"ANONYMOUS">>}},
@@ -497,51 +473,41 @@ send(Record, FrameType, #state{socket = Socket}) ->
     Encoded = amqp10_framing:encode_bin(Record),
     Frame = amqp10_binary_generator:build_frame(0, FrameType, Encoded),
     ?DBG("CONN <- ~tp", [Record]),
-    amqp10_client_socket:send(Socket, Frame).
+    socket_send(Socket, Frame).
 
 send_heartbeat(#state{socket = Socket}) ->
     Frame = amqp10_binary_generator:build_heartbeat_frame(),
-    amqp10_client_socket:send(Socket, Frame).
+    socket_send(Socket, Frame).
 
-notify_opened(#{notify_when_opened := none}, _) ->
+socket_send({tcp, Socket}, Data) ->
+    gen_tcp:send(Socket, Data);
+socket_send({ssl, Socket}, Data) ->
+    ssl:send(Socket, Data).
+
+socket_shutdown({tcp, Socket}, How) ->
+    gen_tcp:shutdown(Socket, How);
+socket_shutdown({ssl, Socket}, How) ->
+    ssl:shutdown(Socket, How).
+
+notify_opened(#{notify_when_opened := none}) ->
     ok;
-notify_opened(#{notify_when_opened := Pid} = Config, Perf)
-  when is_pid(Pid) ->
-    notify_opened0(Config, Pid, Perf);
-notify_opened(#{notify := Pid} = Config, Perf)
-  when is_pid(Pid) ->
-    notify_opened0(Config, Pid, Perf);
-notify_opened(_, _) ->
-    ok.
-
-notify_opened0(Config, Pid, Perf) ->
-    Evt = case Config of
-              #{notify_with_performative := true} ->
-                  {opened, Perf};
-              _ ->
-                  opened
-          end,
-    Pid ! amqp10_event(Evt),
+notify_opened(#{notify_when_opened := Pid}) when is_pid(Pid) ->
+    Pid ! amqp10_event(opened),
+    ok;
+notify_opened(#{notify := Pid}) when is_pid(Pid) ->
+    Pid ! amqp10_event(opened),
+    ok;
+notify_opened(_) ->
     ok.
 
 notify_closed(#{notify_when_closed := none}, _Reason) ->
     ok;
 notify_closed(#{notify := none}, _Reason) ->
     ok;
-notify_closed(#{notify_when_closed := Pid} = Config, Reason)
-  when is_pid(Pid) ->
-    notify_closed0(Config, Pid, Reason);
-notify_closed(#{notify := Pid} = Config, Reason)
-  when is_pid(Pid) ->
-    notify_closed0(Config, Pid, Reason).
-
-notify_closed0(#{notify_with_performative := true}, Pid, Perf = #'v1_0.close'{}) ->
-    Pid ! amqp10_event({closed, Perf}),
+notify_closed(#{notify_when_closed := Pid}, Reason) when is_pid(Pid) ->
+    Pid ! amqp10_event({closed, Reason}),
     ok;
-notify_closed0(_, Pid,  #'v1_0.close'{error = Error}) ->
-    Pid ! amqp10_event({closed, translate_err(Error)}),
-    ok;
-notify_closed0(_, Pid, Reason) ->
+notify_closed(#{notify := Pid}, Reason) when is_pid(Pid) ->
     Pid ! amqp10_event({closed, Reason}),
     ok.
 

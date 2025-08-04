@@ -2,17 +2,15 @@
 %% License, v. 2.0. If a copy of the MPL was not distributed with this
 %% file, You can obtain one at https://mozilla.org/MPL/2.0/.
 %%
-%% Copyright (c) 2007-2025 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
+%% Copyright (c) 2007-2024 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom Inc. and/or its subsidiaries. All rights reserved.
 %%
 -module(amqp10_client_session).
 
 -behaviour(gen_statem).
 
 -include("amqp10_client.hrl").
--include("amqp10_client_internal.hrl").
 -include_lib("amqp10_common/include/amqp10_framing.hrl").
 -include_lib("amqp10_common/include/amqp10_types.hrl").
--include_lib("kernel/include/logger.hrl").
 
 %% Public API.
 -export(['begin'/1,
@@ -22,12 +20,9 @@
          attach/2,
          detach/2,
          transfer/3,
-         disposition/5,
-         flow_link/4
+         flow/4,
+         disposition/5
         ]).
-
-%% Manual session flow control is currently only used in tests.
--export([flow/3]).
 
 %% Private API
 -export([start_link/4,
@@ -56,8 +51,7 @@
         [add/2,
          diff/2]).
 
-%% By default, we want to keep the server's remote-incoming-window large at all times.
--define(DEFAULT_MAX_INCOMING_WINDOW, 100_000).
+-define(MAX_SESSION_WINDOW_SIZE, 65535).
 -define(UINT_OUTGOING_WINDOW, {uint, ?UINT_MAX}).
 -define(INITIAL_OUTGOING_DELIVERY_ID, ?UINT_MAX).
 %% "The next-outgoing-id MAY be initialized to an arbitrary value" [2.5.6]
@@ -67,12 +61,9 @@
 -define(INITIAL_DELIVERY_COUNT, ?UINT_MAX - 2).
 
 -type link_name() :: binary().
-%% https://docs.oasis-open.org/amqp/core/v1.0/os/amqp-core-messaging-v1.0-os.html#type-address-string
-%% or
-%% https://docs.oasis-open.org/amqp/anonterm/v1.0/anonterm-v1.0.html
--type terminus_address() :: binary() | null.
+-type link_address() :: binary().
 -type link_role() :: sender | receiver.
--type link_target() :: {pid, pid()} | terminus_address() | undefined.
+-type link_target() :: {pid, pid()} | binary() | undefined.
 %% "The locally chosen handle is referred to as the output handle." [2.6.2]
 -type output_handle() :: link_handle().
 %% "The remotely chosen handle is referred to as the input handle." [2.6.2]
@@ -80,15 +71,15 @@
 
 -type terminus_durability() :: none | configuration | unsettled_state.
 
--type target_def() :: #{address => terminus_address(),
+-type target_def() :: #{address => link_address(),
                         durable => terminus_durability()}.
--type source_def() :: #{address => terminus_address(),
+-type source_def() :: #{address => link_address(),
                         durable => terminus_durability()}.
 
 -type attach_role() :: {sender, target_def()} | {receiver, source_def(), pid()}.
 
 % http://www.amqp.org/specification/1.0/filters
--type filter() :: #{binary() => #filter{} | binary() | map() | list(binary())}.
+-type filter() :: #{binary() => binary() | map() | list(binary())}.
 -type max_message_size() :: undefined | non_neg_integer().
 -type footer_opt() :: crc32 | adler32.
 
@@ -117,7 +108,6 @@
               terminus_durability/0,
               attach_args/0,
               attach_role/0,
-              terminus_address/0,
               target_def/0,
               source_def/0,
               filter/0,
@@ -139,8 +129,7 @@
          available = 0 :: non_neg_integer(),
          drain = false :: boolean(),
          partial_transfers :: undefined | {#'v1_0.transfer'{}, [binary()]},
-         auto_flow :: never | {RenewWhenBelow :: pos_integer(),
-                               Credit :: pos_integer()},
+         auto_flow :: never | {auto, RenewWhenBelow :: pos_integer(), Credit :: pos_integer()},
          incoming_unsettled = #{} :: #{delivery_number() => ok},
          footer_opt :: footer_opt() | undefined
         }).
@@ -151,16 +140,13 @@
 
          %% session flow control, see section 2.5.6
          next_incoming_id :: transfer_number() | undefined,
-         %% Can become negative if the peer overshoots our window.
-         incoming_window :: integer(),
-         auto_flow :: never | {RenewWhenBelow :: pos_integer(),
-                               NewWindowSize :: pos_integer()},
+         incoming_window = ?MAX_SESSION_WINDOW_SIZE :: non_neg_integer(),
          next_outgoing_id = ?INITIAL_OUTGOING_TRANSFER_ID :: transfer_number(),
          remote_incoming_window = 0 :: non_neg_integer(),
          remote_outgoing_window = 0 :: non_neg_integer(),
 
          reader :: pid(),
-         socket :: amqp10_client_socket:socket() | undefined,
+         socket :: amqp10_client_connection:amqp10_socket() | undefined,
          links = #{} :: #{output_handle() => #link{}},
          link_index = #{} :: #{{link_role(), link_name()} => output_handle()},
          link_handle_index = #{} :: #{input_handle() => output_handle()},
@@ -214,17 +200,7 @@ transfer(Session, Amqp10Msg, Timeout) ->
     [Transfer | Sections] = amqp10_msg:to_amqp_records(Amqp10Msg),
     gen_statem:call(Session, {transfer, Transfer, Sections}, Timeout).
 
--spec flow(pid(), non_neg_integer(), never | pos_integer()) -> ok.
-flow(Session, IncomingWindow, RenewWhenBelow) when
-      %% Check that the RenewWhenBelow value make sense.
-      RenewWhenBelow =:= never orelse
-      is_integer(RenewWhenBelow) andalso
-      RenewWhenBelow > 0 andalso
-      RenewWhenBelow =< IncomingWindow ->
-    gen_statem:cast(Session, {flow_session, IncomingWindow, RenewWhenBelow}).
-
--spec flow_link(pid(), link_handle(), #'v1_0.flow'{}, never | pos_integer()) -> ok.
-flow_link(Session, Handle, Flow, RenewWhenBelow) ->
+flow(Session, Handle, Flow, RenewWhenBelow) ->
     gen_statem:cast(Session, {flow_link, Handle, Flow, RenewWhenBelow}).
 
 %% Sending a disposition on a sender link (with receiver-settle-mode = second)
@@ -246,7 +222,7 @@ disposition(#link_ref{role = receiver,
 start_link(From, Channel, Reader, ConnConfig) ->
     gen_statem:start_link(?MODULE, [From, Channel, Reader, ConnConfig], []).
 
--spec socket_ready(pid(), amqp10_client_socket:socket()) -> ok.
+-spec socket_ready(pid(), amqp10_client_connection:amqp10_socket()) -> ok.
 socket_ready(Pid, Socket) ->
     gen_statem:cast(Pid, {socket_ready, Socket}).
 
@@ -263,9 +239,6 @@ init([FromPid, Channel, Reader, ConnConfig]) ->
                    channel = Channel,
                    reader = Reader,
                    connection_config = ConnConfig,
-                   incoming_window = ?DEFAULT_MAX_INCOMING_WINDOW,
-                   auto_flow = {?DEFAULT_MAX_INCOMING_WINDOW div 2,
-                                ?DEFAULT_MAX_INCOMING_WINDOW},
                    early_attach_requests = []},
     {ok, unmapped, State}.
 
@@ -281,7 +254,7 @@ unmapped({call, From}, {attach, Attach},
 begin_sent(cast, #'v1_0.begin'{remote_channel = {ushort, RemoteChannel},
                                next_outgoing_id = {uint, NOI},
                                incoming_window = {uint, InWindow},
-                               outgoing_window = {uint, OutWindow}} = Begin,
+                               outgoing_window = {uint, OutWindow}},
            #state{early_attach_requests = EARs} = State) ->
 
     State1 = State#state{remote_channel = RemoteChannel},
@@ -291,7 +264,7 @@ begin_sent(cast, #'v1_0.begin'{remote_channel = {ushort, RemoteChannel},
                                  S2
                          end, State1, EARs),
 
-    ok = notify_session_begun(Begin, State2),
+    ok = notify_session_begun(State2),
 
     {next_state, mapped, State2#state{early_attach_requests = [],
                                       next_incoming_id = NOI,
@@ -309,35 +282,40 @@ mapped(cast, 'end', State) ->
 mapped(cast, {flow_link, OutHandle, Flow0, RenewWhenBelow}, State0) ->
     State = send_flow_link(OutHandle, Flow0, RenewWhenBelow, State0),
     {keep_state, State};
-mapped(cast, {flow_session, IncomingWindow, RenewWhenBelow}, State0) ->
-    AutoFlow = case RenewWhenBelow of
-                   never -> never;
-                   _ -> {RenewWhenBelow, IncomingWindow}
-               end,
-    State = State0#state{incoming_window = IncomingWindow,
-                         auto_flow = AutoFlow},
-    send_flow_session(State),
-    {keep_state, State};
-mapped(cast, #'v1_0.end'{} = End, State) ->
+mapped(cast, {flow_session, Flow0 = #'v1_0.flow'{incoming_window = {uint, IncomingWindow}}},
+       #state{next_incoming_id = NII,
+              next_outgoing_id = NOI} = State) ->
+    Flow = Flow0#'v1_0.flow'{
+                   next_incoming_id = maybe_uint(NII),
+                   next_outgoing_id = uint(NOI),
+                   outgoing_window = ?UINT_OUTGOING_WINDOW},
+    ok = send(Flow, State),
+    {keep_state, State#state{incoming_window = IncomingWindow}};
+mapped(cast, #'v1_0.end'{error = Err}, State) ->
     %% We receive the first end frame, reply and terminate.
     _ = send_end(State),
     % TODO: send notifications for links?
-    ok = notify_session_ended(End, State),
+    Reason = reason(Err),
+    ok = notify_session_ended(State, Reason),
     {stop, normal, State};
 mapped(cast, #'v1_0.attach'{name = {utf8, Name},
                             initial_delivery_count = IDC,
                             handle = {uint, InHandle},
                             role = PeerRoleBool,
+                            snd_settle_mode = PeerSndSettleMode,
+                            rcv_settle_mode = PeerRcvSettleMode,
                             max_message_size = MaybeMaxMessageSize} = Attach,
        #state{links = Links, link_index = LinkIndex,
               link_handle_index = LHI} = State0) ->
+    logger:info("[AMQP_DEBUG] Broker ATTACH response: name=~p, peer_snd_settle_mode=~s, peer_rcv_settle_mode=~s",
+                [Name, snd_settle_mode_to_string(PeerSndSettleMode), rcv_settle_mode_to_string(PeerRcvSettleMode)]),
 
     OurRoleBool = not PeerRoleBool,
     OurRole = boolean_to_role(OurRoleBool),
     LinkIndexKey = {OurRole, Name},
     #{LinkIndexKey := OutHandle} = LinkIndex,
     #{OutHandle := Link0} = Links,
-    ok = notify_link_attached(Link0, Attach, State0),
+    ok = notify_link_attached(Link0),
 
     {DeliveryCount, MaxMessageSize} =
     case Link0 of
@@ -360,11 +338,13 @@ mapped(cast, #'v1_0.attach'{name = {utf8, Name},
                          link_index = maps:remove(LinkIndexKey, LinkIndex),
                          link_handle_index = LHI#{InHandle => OutHandle}},
     {keep_state, State};
-mapped(cast, #'v1_0.detach'{handle = {uint, InHandle}} = Detach,
+mapped(cast, #'v1_0.detach'{handle = {uint, InHandle},
+                            error = Err},
        #state{links = Links, link_handle_index = LHI} = State0) ->
     with_link(InHandle, State0,
               fun (#link{output_handle = OutHandle} = Link, State) ->
-                      ok = notify_link_detached(Link, Detach, State),
+                      Reason = reason(Err),
+                      ok = notify_link_detached(Link, Reason),
                       {keep_state,
                        State#state{links = maps:remove(OutHandle, Links),
                                    link_handle_index = maps:remove(InHandle, LHI)}}
@@ -412,10 +392,14 @@ mapped(cast, {Transfer0 = #'v1_0.transfer'{handle = {uint, InHandle}},
 
     Link2 = case Settled of
                 true ->
+                    logger:info("[AMQP_DEBUG] Received SETTLED transfer, delivery_id=~p", [DeliveryId]),
                     Link1;
                 _ ->
                     %% "If not set on the first (or only) transfer for a (multi-transfer) delivery,
                     %% then the settled flag MUST be interpreted as being false." [2.7.5]
+                    NewUnsettledCount = map_size(Unsettled) + 1,
+                    logger:info("[AMQP_DEBUG] Received UNSETTLED transfer, delivery_id=~p, unsettled_count=~p->~p", 
+                                [DeliveryId, map_size(Unsettled), NewUnsettledCount]),
                     Link1#link{incoming_unsettled = Unsettled#{DeliveryId => ok}}
             end,
     case decode_as_msg(Transfer, Payload, FooterOpt) of
@@ -435,7 +419,7 @@ mapped(cast, {Transfer0 = #'v1_0.transfer'{handle = {uint, InHandle}},
                     notify_credit_exhausted(Link3),
                     {keep_state, State};
                 {transfer_limit_exceeded, Link3, State} ->
-                    ?LOG_WARNING("transfer_limit_exceeded for link ~tp", [Link3]),
+                    logger:warning("transfer_limit_exceeded for link ~tp", [Link3]),
                     Link = detach_with_error_cond(Link3,
                                                   State,
                                                   ?V_1_0_LINK_ERROR_TRANSFER_LIMIT_EXCEEDED,
@@ -447,7 +431,7 @@ mapped(cast, {Transfer0 = #'v1_0.transfer'{handle = {uint, InHandle}},
                             io_lib:format(
                               "~s checksum error: expected ~b, actual ~b",
                               [FooterOpt, Expected, Actual])),
-            ?LOG_WARNING("deteaching link ~tp due to ~s", [Link2, Description]),
+            logger:warning("deteaching link ~tp due to ~s", [Link2, Description]),
             Link = detach_with_error_cond(Link2,
                                           State0,
                                           ?V_1_0_AMQP_ERROR_DECODE_ERROR,
@@ -486,9 +470,14 @@ mapped(cast, #'v1_0.disposition'{role = true,
 
     {keep_state, State#state{outgoing_unsettled = Unsettled}};
 mapped(cast, Frame, State) ->
-    ?LOG_WARNING("Unhandled session frame ~tp in state ~tp",
-                 [Frame, State]),
+    logger:warning("Unhandled session frame ~tp in state ~tp",
+                             [Frame, State]),
     {keep_state, State};
+mapped({call, From},
+       {transfer, _Transfer, _Sections},
+       #state{remote_incoming_window = Window})
+  when Window =< 0 ->
+    {keep_state_and_data, {reply, From, {error, remote_incoming_window_exceeded}}};
 mapped({call, From},
        {transfer, _Transfer, _Sections},
        #state{remote_incoming_window = Window})
@@ -567,12 +556,13 @@ mapped({call, From}, Msg, State) ->
     {keep_state, State1, {reply, From, Reply}};
 
 mapped(_EvtType, Msg, _State) ->
-    ?LOG_WARNING("amqp10_session: unhandled msg in mapped state ~W",
-                 [Msg, 10]),
+    logger:warning("amqp10_session: unhandled msg in mapped state ~W",
+                   [Msg, 10]),
     keep_state_and_data.
 
-end_sent(_EvtType, #'v1_0.end'{} = End, State) ->
-    ok = notify_session_ended(End, State),
+end_sent(_EvtType, #'v1_0.end'{error = Err}, State) ->
+    Reason = reason(Err),
+    ok = notify_session_ended(State, Reason),
     {stop, normal, State};
 end_sent(_EvtType, _Frame, _State) ->
     % just drop frames here
@@ -626,8 +616,8 @@ send_transfer(Transfer0, Sections0, FooterOpt, MaxMessageSize,
                      channel = Channel,
                      connection_config = Config}) ->
     OutMaxFrameSize = maps:get(outgoing_max_frame_size, Config),
-    Transfer = Transfer0#'v1_0.transfer'{more = false},
-    TransferSize = iolist_size(amqp10_framing:encode_bin(Transfer)),
+    Transfer = amqp10_framing:encode_bin(Transfer0),
+    TransferSize = iolist_size(Transfer),
     Sections = encode_sections(Sections0, FooterOpt),
     SectionsBin = iolist_to_binary(Sections),
     if is_integer(MaxMessageSize) andalso
@@ -637,8 +627,8 @@ send_transfer(Transfer0, Sections0, FooterOpt, MaxMessageSize,
        true ->
            % TODO: this does not take the extended header into account
            % see: 2.3
-           MaxPayloadSize = OutMaxFrameSize - ?FRAME_HEADER_SIZE - TransferSize,
-           Frames = build_frames(Channel, Transfer, SectionsBin, MaxPayloadSize, []),
+           MaxPayloadSize = OutMaxFrameSize - TransferSize - ?FRAME_HEADER_SIZE,
+           Frames = build_frames(Channel, Transfer0, SectionsBin, MaxPayloadSize, []),
            ok = socket_send(Socket, Frames),
            {ok, length(Frames)}
     end.
@@ -683,47 +673,42 @@ is_bare_message_section(_Section) ->
 
 send_flow_link(OutHandle,
                #'v1_0.flow'{link_credit = {uint, Credit}} = Flow0, RenewWhenBelow,
-               #state{links = Links} = State) ->
+               #state{links = Links,
+                      next_incoming_id = NII,
+                      next_outgoing_id = NOI,
+                      incoming_window = InWin} = State) ->
     AutoFlow = case RenewWhenBelow of
                    never -> never;
-                   _ -> {RenewWhenBelow, Credit}
+                   Limit -> {auto, Limit, Credit}
                end,
     #{OutHandle := #link{output_handle = H,
                          role = receiver,
                          delivery_count = DeliveryCount,
-                         available = Available} = Link} = Links,
-    Flow1 = Flow0#'v1_0.flow'{
-                    handle = uint(H),
-                    %% "In the event that the receiving link endpoint has not yet seen the
-                    %% initial attach frame from the sender this field MUST NOT be set." [2.7.4]
-                    delivery_count = maybe_uint(DeliveryCount),
-                    available = uint(Available)},
-    Flow = set_flow_session_fields(Flow1, State),
+                         available = Available,
+                         link_credit = CurrentLC,
+                         incoming_unsettled = CurrentUnsettled} = Link} = Links,
+    logger:info("[AMQP_DEBUG] SENDING FLOW: granting_credits=~p, current_link_credit=~p, current_unsettled_count=~p, renew_when_below=~p",
+                [Credit, CurrentLC, map_size(CurrentUnsettled), RenewWhenBelow]),
+    Flow = Flow0#'v1_0.flow'{
+                   handle = uint(H),
+                   %% "This value MUST be set if the peer has received the begin
+                   %% frame for the session, and MUST NOT be set if it has not." [2.7.4]
+                   next_incoming_id = maybe_uint(NII),
+                   next_outgoing_id = uint(NOI),
+                   outgoing_window = ?UINT_OUTGOING_WINDOW,
+                   incoming_window = uint(InWin),
+                   %% "In the event that the receiving link endpoint has not yet seen the
+                   %% initial attach frame from the sender this field MUST NOT be set." [2.7.4]
+                   delivery_count = maybe_uint(DeliveryCount),
+                   available = uint(Available)},
     ok = send(Flow, State),
     State#state{links = Links#{OutHandle =>
                                Link#link{link_credit = Credit,
                                          auto_flow = AutoFlow}}}.
 
-send_flow_session(State) ->
-    Flow = set_flow_session_fields(#'v1_0.flow'{}, State),
-    ok = send(Flow, State).
-
-set_flow_session_fields(Flow, #state{next_incoming_id = NID,
-                                     incoming_window = IW,
-                                     next_outgoing_id = NOI}) ->
-    Flow#'v1_0.flow'{
-           %% "This value MUST be set if the peer has received the begin
-           %% frame for the session, and MUST NOT be set if it has not." [2.7.4]
-           next_incoming_id = maybe_uint(NID),
-           %% IncomingWindow0 can be negative when the sending server overshoots our window.
-           %% We must set a floor of 0 in the FLOW frame because field incoming-window is an uint.
-           incoming_window = uint(max(0, IW)),
-           next_outgoing_id = uint(NOI),
-           outgoing_window = ?UINT_OUTGOING_WINDOW}.
-
 build_frames(Channel, Trf, Bin, MaxPayloadSize, Acc)
   when byte_size(Bin) =< MaxPayloadSize ->
-    T = amqp10_framing:encode_bin(Trf),
+    T = amqp10_framing:encode_bin(Trf#'v1_0.transfer'{more = false}),
     Frame = amqp10_binary_generator:build_frame(Channel, [T, Bin]),
     lists:reverse([Frame | Acc]);
 build_frames(Channel, Trf, Payload, MaxPayloadSize, Acc) ->
@@ -734,39 +719,23 @@ build_frames(Channel, Trf, Payload, MaxPayloadSize, Acc) ->
 
 make_source(#{role := {sender, _}}) ->
     #'v1_0.source'{};
-make_source(#{role := {receiver, Source, _Pid},
-              filter := Filter}) ->
+make_source(#{role := {receiver, #{address := Address} = Source, _Pid}, filter := Filter}) ->
     Durable = translate_terminus_durability(maps:get(durable, Source, none)),
-    Dynamic = maps:get(dynamic, Source, false),
     TranslatedFilter = translate_filters(Filter),
-    #'v1_0.source'{address = make_address(Source),
+    #'v1_0.source'{address = {utf8, Address},
                    durable = {uint, Durable},
-                   dynamic = Dynamic,
-                   filter = TranslatedFilter,
-                   capabilities = make_capabilities(Source)}.
+                   filter = TranslatedFilter}.
 
 make_target(#{role := {receiver, _Source, _Pid}}) ->
     #'v1_0.target'{};
-make_target(#{role := {sender, Target}}) ->
+make_target(#{role := {sender, #{address := Address} = Target}}) ->
     Durable = translate_terminus_durability(maps:get(durable, Target, none)),
-    Dynamic = maps:get(dynamic, Target, false),
-    #'v1_0.target'{address = make_address(Target),
-                   durable = {uint, Durable},
-                   dynamic = Dynamic,
-                   capabilities = make_capabilities(Target)}.
-
-make_address(#{address := Addr}) ->
-    if is_binary(Addr) ->
-           {utf8, Addr};
-       is_atom(Addr) ->
-           Addr
-    end.
-
-make_capabilities(#{capabilities := Caps0}) ->
-    Caps = [{symbol, C} || C <- Caps0],
-    {array, symbol, Caps};
-make_capabilities(_) ->
-    undefined.
+    TargetAddr = case is_binary(Address) of
+                     true -> {utf8, Address};
+                     false -> Address
+                 end,
+    #'v1_0.target'{address = TargetAddr,
+                   durable = {uint, Durable}}.
 
 max_message_size(#{max_message_size := Size})
   when is_integer(Size) andalso
@@ -780,42 +749,34 @@ translate_terminus_durability(configuration) -> 1;
 translate_terminus_durability(unsettled_state) -> 2.
 
 translate_filters(Filters)
-  when map_size(Filters) =:= 0 ->
+  when is_map(Filters) andalso
+       map_size(Filters) == 0 ->
     undefined;
-translate_filters(Filters) ->
-    {map, lists:map(
-            fun({Name, #filter{descriptor = Desc,
-                               value = V}})
-                  when is_binary(Name) ->
-                    Descriptor = if is_binary(Desc) -> {symbol, Desc};
-                                    is_integer(Desc) -> {ulong, Desc}
-                                 end,
-                    {{symbol, Name}, {described, Descriptor, V}};
-               ({<<"apache.org:legacy-amqp-headers-binding:map">> = K, V})
-                 when is_map(V) ->
-                    %% special case conversion
-                    Key = sym(K),
-                    Val = translate_legacy_amqp_headers_binding(V),
-                    {Key, {described, Key, Val}};
-               ({K, V})
-                 when is_binary(K) ->
-                    Key = {symbol, K},
-                    Val = filter_value_type(V),
-                    {Key, {described, Key, Val}}
-            end, maps:to_list(Filters))}.
+translate_filters(Filters)
+  when is_map(Filters) ->
+    {map,
+     maps:fold(
+       fun
+          (<<"apache.org:legacy-amqp-headers-binding:map">> = K, V, Acc) when is_map(V) ->
+               %% special case conversion
+               Key = sym(K),
+               [{Key, {described, Key, translate_legacy_amqp_headers_binding(V)}} | Acc];
+          (K, V, Acc) when is_binary(K) ->
+               %% try treat any filter value generically
+               Key = sym(K),
+               Value = filter_value_type(V),
+               [{Key, {described, Key, Value}} | Acc]
+       end, [], Filters)}.
 
-filter_value_type(V)
-  when is_binary(V) ->
+filter_value_type(V) when is_binary(V) ->
     %% this is clearly not always correct
     {utf8, V};
 filter_value_type(V)
   when is_integer(V) andalso V >= 0 ->
     {uint, V};
-filter_value_type(VList)
-  when is_list(VList) ->
+filter_value_type(VList) when is_list(VList) ->
     {list, [filter_value_type(V) || V <- VList]};
-filter_value_type({T, _} = V)
-  when is_atom(T) ->
+filter_value_type({T, _} = V) when is_atom(T) ->
     %% looks like an already tagged type, just pass it through
     V.
 
@@ -884,14 +845,18 @@ send_attach(Send, #{name := Name, role := RoleTuple} = Args, {FromPid, _},
                                   end,
     Role = element(1, RoleTuple),
     % create attach performative
+    SndSettleMode = snd_settle_mode(Args),
+    RcvSettleMode = rcv_settle_mode(Args),
+    logger:info("[AMQP_DEBUG] send_attach: Args=~p, snd_settle_mode=~s, rcv_settle_mode=~s, role=~p",
+                [Args, snd_settle_mode_to_string(SndSettleMode), rcv_settle_mode_to_string(RcvSettleMode), Role]),
     Attach = #'v1_0.attach'{name = {utf8, Name},
                             role = role_to_boolean(Role),
                             handle = {uint, OutHandle},
                             source = Source,
                             properties = Properties,
                             initial_delivery_count = InitialDeliveryCount,
-                            snd_settle_mode = snd_settle_mode(Args),
-                            rcv_settle_mode = rcv_settle_mode(Args),
+                            snd_settle_mode = SndSettleMode,
+                            rcv_settle_mode = RcvSettleMode,
                             target = Target,
                             max_message_size = MaxMessageSize},
     ok = Send(Attach, State),
@@ -1042,24 +1007,10 @@ maybe_notify_link_credit(#link{role = sender,
 maybe_notify_link_credit(_Old, _New) ->
     ok.
 
-notify_link_attached(Link, Perf, #state{connection_config = Cfg}) ->
-    What = case Cfg of
-               #{notify_with_performative := true} ->
-                   {attached, Perf};
-               _ ->
-                   attached
-           end,
-    notify_link(Link, What).
+notify_link_attached(Link) ->
+    notify_link(Link, attached).
 
-notify_link_detached(Link,
-                     Perf = #'v1_0.detach'{error = Err},
-                     #state{connection_config = Cfg}) ->
-    Reason = case Cfg of
-                 #{notify_with_performative := true} ->
-                     Perf;
-                 _ ->
-                     reason(Err)
-             end,
+notify_link_detached(Link, Reason) ->
     notify_link(Link, {detached, Reason}).
 
 notify_link(#link{notify = Pid, ref = Ref}, What) ->
@@ -1067,26 +1018,11 @@ notify_link(#link{notify = Pid, ref = Ref}, What) ->
     Pid ! Evt,
     ok.
 
-notify_session_begun(Perf, #state{notify = Pid,
-                                  connection_config = Cfg}) ->
-    Evt = case Cfg of
-              #{notify_with_performative := true} ->
-                  {begun, Perf};
-              _ ->
-                  begun
-          end,
-    Pid ! amqp10_session_event(Evt),
+notify_session_begun(#state{notify = Pid}) ->
+    Pid ! amqp10_session_event(begun),
     ok.
 
-notify_session_ended(Perf = #'v1_0.end'{error = Err},
-                     #state{notify = Pid,
-                            connection_config = Cfg}) ->
-    Reason = case Cfg of
-                 #{notify_with_performative := true} ->
-                     Perf;
-                 _ ->
-                     reason(Err)
-             end,
+notify_session_ended(#state{notify = Pid}, Reason) ->
     Pid ! amqp10_session_event({ended, Reason}),
     ok.
 
@@ -1105,62 +1041,67 @@ book_transfer_send(Num, #link{output_handle = Handle} = Link,
                 links = Links#{Handle => book_link_transfer_send(Link)}}.
 
 book_partial_transfer_received(#state{next_incoming_id = NID,
-                                      incoming_window = IW,
-                                      remote_outgoing_window = ROW} = State0) ->
-    State = State0#state{next_incoming_id = add(NID, 1),
-                         incoming_window = IW - 1,
-                         remote_outgoing_window = ROW - 1},
-    maybe_widen_incoming_window(State).
+                                      remote_outgoing_window = ROW} = State) ->
+    State#state{next_incoming_id = add(NID, 1),
+                remote_outgoing_window = ROW - 1}.
 
 book_transfer_received(State = #state{connection_config =
                                       #{transfer_limit_margin := Margin}},
                        #link{link_credit = Margin} = Link) ->
+    logger:warning("[AMQP_DEBUG] Transfer limit exceeded: link_credit=~p equals margin=~p", [Margin, Margin]),
     {transfer_limit_exceeded, Link, State};
 book_transfer_received(#state{next_incoming_id = NID,
-                              incoming_window = IW,
                               remote_outgoing_window = ROW,
-                              links = Links} = State0,
+                              links = Links} = State,
                        #link{output_handle = OutHandle,
                              delivery_count = DC,
                              link_credit = LC,
-                             available = Avail} = Link) ->
+                             available = Avail,
+                             incoming_unsettled = Unsettled} = Link) ->
     Link1 = Link#link{delivery_count = add(DC, 1),
                       link_credit = LC - 1,
                       %% "the receiver MUST maintain a floor of zero in its
                       %% calculation of the value of available" [2.6.7]
                       available = max(0, Avail - 1)},
-    State1 = State0#state{links = Links#{OutHandle => Link1},
-                          next_incoming_id = add(NID, 1),
-                          incoming_window = IW - 1,
-                          remote_outgoing_window = ROW - 1},
-    State = maybe_widen_incoming_window(State1),
+    UnsettledCount = map_size(Unsettled),
+    logger:info("[AMQP_DEBUG] book_transfer_received: old_link_credit=~p, new_link_credit=~p, delivery_count=~p->~p, unsettled_count=~p",
+                [LC, LC - 1, DC, add(DC, 1), UnsettledCount]),
+    State1 = State#state{links = Links#{OutHandle => Link1},
+                         next_incoming_id = add(NID, 1),
+                         remote_outgoing_window = ROW - 1},
     case Link1 of
         #link{link_credit = 0,
               auto_flow = never} ->
-            {credit_exhausted, Link1, State};
+            logger:warning("[AMQP_DEBUG] Credit exhausted (auto_flow=never): link_credit=0"),
+            {credit_exhausted, Link1, State1};
+        #link{link_credit = 0} ->
+            logger:info("[AMQP_DEBUG] Credit reached 0 but auto_flow is enabled, will check for renewal"),
+            {ok, Link1, State1};
         _ ->
-            {ok, Link1, State}
+            {ok, Link1, State1}
     end.
 
-maybe_widen_incoming_window(
-  State0 = #state{incoming_window = IncomingWindow,
-                  auto_flow = {RenewWhenBelow, NewWindowSize}})
-  when IncomingWindow < RenewWhenBelow ->
-    State = State0#state{incoming_window = NewWindowSize},
-    send_flow_session(State),
-    State;
-maybe_widen_incoming_window(State) ->
-    State.
-
 auto_flow(#link{link_credit = LC,
-                auto_flow = {RenewWhenBelow, Credit},
+                auto_flow = {auto, RenewWhenBelow, Credit},
                 output_handle = OutHandle,
                 incoming_unsettled = Unsettled},
           State)
   when LC + map_size(Unsettled) < RenewWhenBelow ->
+    UnsettledCount = map_size(Unsettled),
+    Total = LC + UnsettledCount,
+    logger:info("[AMQP_DEBUG] auto_flow TRIGGERED: link_credit=~p, unsettled_count=~p, total=~p, renew_when_below=~p, granting_credits=~p",
+                [LC, UnsettledCount, Total, RenewWhenBelow, Credit]),
     send_flow_link(OutHandle,
                    #'v1_0.flow'{link_credit = {uint, Credit}},
                    RenewWhenBelow, State);
+auto_flow(#link{link_credit = LC,
+                auto_flow = {auto, RenewWhenBelow, _Credit},
+                incoming_unsettled = Unsettled}, State) ->
+    UnsettledCount = map_size(Unsettled),
+    Total = LC + UnsettledCount,
+    logger:info("[AMQP_DEBUG] auto_flow NOT triggered: link_credit=~p, unsettled_count=~p, total=~p, renew_when_below=~p (total >= threshold)",
+                [LC, UnsettledCount, Total, RenewWhenBelow]),
+    State;
 auto_flow(_, State) ->
     State.
 
@@ -1192,7 +1133,7 @@ decode_as_msg(Transfer, Payload, undefined) ->
     Sections = amqp10_framing:decode_bin(Payload),
     {ok, amqp10_msg:from_amqp_records([Transfer | Sections])};
 decode_as_msg(Transfer, Payload, FooterOpt) ->
-    PosSections = decode_sections([], Payload, byte_size(Payload), 0),
+    PosSections = decode_sections([], Payload, size(Payload), 0),
     Sections = lists:map(fun({_Pos, S}) -> S end, PosSections),
     Msg = amqp10_msg:from_amqp_records([Transfer | Sections]),
     OkMsg = {ok, Msg},
@@ -1241,9 +1182,8 @@ amqp10_session_event(Evt) ->
     {amqp10_event, {session, self(), Evt}}.
 
 socket_send(Sock, Data) ->
-    case amqp10_client_socket:send(Sock, Data) of
-        ok ->
-            ok;
+    case socket_send0(Sock, Data) of
+        ok -> ok;
         {error, _Reason} ->
             throw({stop, normal})
     end.
@@ -1254,6 +1194,12 @@ notify_credit_exhausted(Link = #link{auto_flow = never}) ->
 notify_credit_exhausted(_Link) ->
     ok.
 
+-dialyzer({no_fail_call, socket_send0/2}).
+socket_send0({tcp, Socket}, Data) ->
+    gen_tcp:send(Socket, Data);
+socket_send0({ssl, Socket}, Data) ->
+    ssl:send(Socket, Data).
+
 -spec make_link_ref(link_role(), pid(), output_handle()) ->
     link_ref().
 make_link_ref(Role, Session, Handle) ->
@@ -1262,10 +1208,32 @@ make_link_ref(Role, Session, Handle) ->
 translate_message_annotations(MA)
   when map_size(MA) > 0 ->
     {map, maps:fold(fun(K, V, Acc) ->
-                            [{sym(K), amqp10_client_types:infer(V)} | Acc]
+                            [{sym(K), wrap_map_value(V)} | Acc]
                     end, [], MA)};
 translate_message_annotations(_MA) ->
     undefined.
+
+wrap_map_value(true) ->
+    {boolean, true};
+wrap_map_value(false) ->
+    {boolean, false};
+wrap_map_value(V) when is_integer(V) ->
+    case V < 0 of
+        true ->
+            {int, V};
+        false ->
+            uint(V)
+    end;
+wrap_map_value(V) when is_binary(V) ->
+    utf8(V);
+wrap_map_value(V) when is_list(V) ->
+    utf8(list_to_binary(V));
+wrap_map_value(V) when is_atom(V) ->
+    utf8(atom_to_list(V));
+wrap_map_value(TaggedValue) when is_atom(element(1, TaggedValue)) ->
+    TaggedValue.
+
+utf8(V) -> amqp10_client_types:utf8(V).
 
 sym(B) when is_binary(B) -> {symbol, B};
 sym(B) when is_list(B) -> {symbol, list_to_binary(B)};
@@ -1292,7 +1260,6 @@ format_status(Status = #{data := Data0}) ->
            remote_channel = RemoteChannel,
            next_incoming_id = NextIncomingId,
            incoming_window = IncomingWindow,
-           auto_flow = SessionAutoFlow,
            next_outgoing_id = NextOutgoingId,
            remote_incoming_window = RemoteIncomingWindow,
            remote_outgoing_window = RemoteOutgoingWindow,
@@ -1357,7 +1324,6 @@ format_status(Status = #{data := Data0}) ->
              remote_channel => RemoteChannel,
              next_incoming_id => NextIncomingId,
              incoming_window => IncomingWindow,
-             auto_flow => SessionAutoFlow,
              next_outgoing_id => NextOutgoingId,
              remote_incoming_window => RemoteIncomingWindow,
              remote_outgoing_window => RemoteOutgoingWindow,
@@ -1374,9 +1340,24 @@ format_status(Status = #{data := Data0}) ->
              notify => Notify},
     Status#{data := Data}.
 
+%% Helper functions for human-readable settlement modes
+snd_settle_mode_to_string({ubyte, 0}) -> "unsettled";
+snd_settle_mode_to_string({ubyte, 1}) -> "settled";
+snd_settle_mode_to_string({ubyte, 2}) -> "mixed";
+snd_settle_mode_to_string({ubyte, N}) -> io_lib:format("unknown(~p)", [N]);
+snd_settle_mode_to_string(undefined) -> "undefined";
+snd_settle_mode_to_string(N) when is_integer(N) -> snd_settle_mode_to_string({ubyte, N});
+snd_settle_mode_to_string(Other) -> io_lib:format("unknown(~p)", [Other]).
+
+rcv_settle_mode_to_string({ubyte, 0}) -> "first";
+rcv_settle_mode_to_string({ubyte, 1}) -> "second";
+rcv_settle_mode_to_string({ubyte, N}) -> io_lib:format("unknown(~p)", [N]);
+rcv_settle_mode_to_string(undefined) -> "undefined";
+rcv_settle_mode_to_string(N) when is_integer(N) -> rcv_settle_mode_to_string({ubyte, N});
+rcv_settle_mode_to_string(Other) -> io_lib:format("unknown(~p)", [Other]).
+
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
--include_lib("kernel/include/logger.hrl").
 
 handle_session_flow_test() ->
     % see spec section: 2.5.6 for logic
@@ -1520,17 +1501,16 @@ translate_filters_selector_filter_test() ->
     } = translate_filters(#{<<"apache.org:selector-filter:string">> => <<"amqp.annotation.x-opt-enqueuedtimeutc > 123456789">>}).
 
 translate_filters_multiple_filters_test() ->
-    {map, Actual} = translate_filters(
-                      #{
-                        <<"apache.org:legacy-amqp-direct-binding:string">> => <<"my topic">>,
-                        <<"apache.org:selector-filter:string">> => <<"amqp.annotation.x-opt-enqueuedtimeutc > 123456789">>
-                       }),
-    Expected = [{{symbol, <<"apache.org:selector-filter:string">>},
-                 {described, {symbol, <<"apache.org:selector-filter:string">>},
-                  {utf8, <<"amqp.annotation.x-opt-enqueuedtimeutc > 123456789">>}}},
-                {{symbol, <<"apache.org:legacy-amqp-direct-binding:string">>},
-                 {described, {symbol, <<"apache.org:legacy-amqp-direct-binding:string">>}, {utf8,<<"my topic">>}}}],
-    ActualSorted = lists:sort(Actual),
-    ExpectedSorted = lists:sort(Expected),
-    ExpectedSorted = ActualSorted.
+    {map,
+        [
+            {{symbol, <<"apache.org:selector-filter:string">>},
+             {described, {symbol, <<"apache.org:selector-filter:string">>},
+              {utf8, <<"amqp.annotation.x-opt-enqueuedtimeutc > 123456789">>}}},
+            {{symbol, <<"apache.org:legacy-amqp-direct-binding:string">>},
+             {described, {symbol, <<"apache.org:legacy-amqp-direct-binding:string">>}, {utf8,<<"my topic">>}}}
+        ]
+    } = translate_filters(#{
+            <<"apache.org:legacy-amqp-direct-binding:string">> => <<"my topic">>,
+            <<"apache.org:selector-filter:string">> => <<"amqp.annotation.x-opt-enqueuedtimeutc > 123456789">>
+        }).
 -endif.
